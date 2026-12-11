@@ -2,6 +2,8 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
   "timezone": "America/New_York",
+  "schedule": ["* 17-23 * * 5", "* * * * 0,6"],
+  "osvVulnerabilityAlerts": true,
   "gitAuthor": "Rob Landry <1853884+roblandry@users.noreply.github.com>",
   "dependencyDashboard": true,
   "customManagers": [
@@ -20,12 +22,14 @@
       "description": "Stable OpenClaw releases only. Upstream also publishes channel tags (latest, extended-stable), variant tags (-slim, -browser), per-arch tags and main-<sha> dev builds; none of those are valid values for OPENCLAW_VERSION.",
       "matchDepNames": ["ghcr.io/openclaw/openclaw"],
       "allowedVersions": "/^[0-9]{4}\\.[0-9]+\\.[0-9]+$/",
-      "automerge": true,
-      "automergeType": "pr",
-      "platformAutomerge": false,
       "labels": ["openclaw-release"],
       "commitMessageTopic": "OpenClaw",
       "commitMessageExtra": "to {{newVersion}}"
+    },
+    {
+      "description": "One PR per dependency: Renovate groups all pins into one \"Pin Dependencies\" PR by default",
+      "matchUpdateTypes": ["pin", "pinDigest"],
+      "groupName": null
     }
   ]
 }
