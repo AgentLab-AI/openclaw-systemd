@@ -72,6 +72,7 @@ r=/usr/local/libexec/openclaw-systemd/repair-if-needed
 d=/etc/systemd/user/service.d/10-openclaw-gateway-repair.conf
 test -x "$r"
 test -x /usr/local/libexec/openclaw-systemd/mark-healthy
+test -x /usr/local/bin/openclaw-probe-startup
 # Must live in the top-level service.d: OpenClaw seals its unit
 # (SERVICE_DEFINITION_SEALED [foreign-owner]) if a unit-specific drop-in is
 # owned by another account.

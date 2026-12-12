@@ -1,0 +1,77 @@
+#!/bin/sh
+# Kubernetes startup probe: "a progressing gateway is healthy, just not
+# finished". Passes if ANY of these holds:
+#
+#   1. /healthz answers.
+#   2. ~/.openclaw/MAINTENANCE is a file younger than 240 minutes (the repair
+#      lifecycle's window, see maintenance.sh; same test the probe has always
+#      applied).
+#   3. ALL of: the gateway unit is activating or active, its current start is
+#      under 60 minutes old, and it is still making progress, meaning it wrote
+#      to the journal in the last 10 minutes (or its start is itself under 10
+#      minutes old, so it cannot have been silent that long yet).
+#
+# Otherwise it fails, so a hung, crashed or ten-minutes-silent start still
+# gets the container restarted, and nothing runs longer than 60 minutes.
+#
+# Progress signal: the journal. The gateway's output (including the Doctor
+# lines forwarded by repair-if-needed and the "integrity check still running
+# ... N s elapsed" lines, every 10s) goes to the journal under the user unit.
+# That is cheap to query (indexed field match, newest entry only), needs no
+# cooperation from the gateway, and silence is a real symptom: the longest gap
+# in the 2026-12-12 slow start (foreground integrity scans of 2.5 GiB and
+# 1.4 GiB databases during Ceph recovery) was 135s. The unit's current start
+# is not matched by InvocationID: any line in the last 10 minutes of a start
+# older than 10 minutes can only come from the current start.
+#
+# Arguments (only the tests and the Helm release pass any):
+#   $1  the .openclaw directory   default /home/openclaw/.openclaw
+#   $2  health URL               default http://127.0.0.1:18789/healthz
+# Every external command has a timeout, so the probe never hangs.
+home=${1:-/home/openclaw/.openclaw}
+url=${2:-http://127.0.0.1:18789/healthz}
+PROGRESS_SECS=600
+MAX_START_SECS=3600
+
+if timeout 6 curl -fsS -m 4 -o /dev/null "$url" 2>/dev/null; then
+  echo "gateway healthy"; exit 0
+fi
+
+m=$home/MAINTENANCE
+if [ -f "$m" ] && [ -n "$(timeout 5 find "$m" -mmin -240 -print -quit 2>/dev/null)" ]; then
+  echo "maintenance marker present"; exit 0
+fi
+
+gw() {
+  timeout 5 setpriv --reuid=1000 --regid=1000 --init-groups -- env \
+    XDG_RUNTIME_DIR=/run/user/1000 \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+    systemctl --user "$@" openclaw-gateway.service 2>/dev/null
+}
+props=$(gw show --timestamp=unix -p ActiveState -p ActiveEnterTimestamp -p InactiveExitTimestamp)
+state=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+case "$state" in
+  active) stamp=$(printf '%s\n' "$props" | sed -n 's/^ActiveEnterTimestamp=//p') ;;
+  activating) stamp=$(printf '%s\n' "$props" | sed -n 's/^InactiveExitTimestamp=//p') ;;
+  *) echo "gateway not answering and not starting (state=${state:-unknown})"; exit 1 ;;
+esac
+# --timestamp=unix prints "@<epoch>"; accept a formatted date as a fallback.
+case "$stamp" in
+  @[0-9]*) since=${stamp#@} ;;
+  ?*) since=$(timeout 5 date -d "$stamp" +%s 2>/dev/null) ;;
+  *) since= ;;
+esac
+case "$since" in ''|*[!0-9]*) echo "gateway $state but its start time is unknown"; exit 1 ;; esac
+age=$(( $(date +%s) - since ))
+if [ "$age" -ge "$MAX_START_SECS" ]; then
+  echo "gateway still $state after ${age}s (limit ${MAX_START_SECS}s)"; exit 1
+fi
+if [ "$age" -lt "$PROGRESS_SECS" ]; then
+  echo "gateway $state, started ${age}s ago"; exit 0
+fi
+last=$(timeout 5 journalctl _SYSTEMD_USER_UNIT=openclaw-gateway.service --since "-$((PROGRESS_SECS / 60))min" \
+  -n 1 -q --no-pager -o cat 2>/dev/null)
+if [ -n "$last" ]; then
+  echo "gateway $state for ${age}s, still logging"; exit 0
+fi
+echo "gateway $state for ${age}s but silent for ${PROGRESS_SECS}s"; exit 1
