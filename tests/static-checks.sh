@@ -246,10 +246,18 @@ case "$*" in
   "--user is-failed openclaw-gateway.service") echo "$STUB_STATE"; [ "$STUB_STATE" = failed ] ;;
   "--user show -p InvocationID --value openclaw-gateway.service") echo "$STUB_INV" ;;
   "--user show -p Result --value openclaw-gateway.service") echo "${STUB_RESULT:-exit-code}" ;;
+  "--user show --timestamp=unix -p ActiveState -p ActiveEnterTimestamp -p InactiveExitTimestamp openclaw-gateway.service")
+    now=$(date +%s)
+    echo "ActiveState=$STUB_STATE"
+    echo "ActiveEnterTimestamp=@$((now - ${STUB_AGE:-0}))"
+    echo "InactiveExitTimestamp=@$((now - ${STUB_AGE:-0}))" ;;
   *) echo "unexpected systemctl $*" >&2; exit 2 ;;
 esac
 EOF
-chmod +x "$sb/setpriv" "$sb/systemctl"
+# For the start-progress check the probe hands to openclaw-probe-startup.
+printf '#!/bin/sh\nexit 22\n' > "$sb/curl"
+printf '#!/bin/sh\n[ "${STUB_LOG:-0}" = 1 ] && echo "gateway output"\nexit 0\n' > "$sb/journalctl"
+chmod +x "$sb/setpriv" "$sb/systemctl" "$sb/curl" "$sb/journalctl"
 rm -f "$pst/stop-requested" "$pst/repair-blocked"
 pl() { PATH=$sb:$PATH STUB_STATE=$1 STUB_INV=${2:-} STUB_RESULT=${3:-exit-code} sh "$probe" "$pst"; }
 want() { # want <exit> <state> [invocation] [Result]
@@ -294,6 +302,27 @@ want 0 failed "$inv1" timeout
 want 1 failed "$inv1" dependency
 want 1 failed "$inv1" resources
 want 1 failed "$inv1" protocol
+# A start that has not become healthy (start-pending) must keep progressing:
+# the startup probe passes a progressing start at once and then stops running.
+pp() { # pp <exit> <age> <logging 0|1> <state>
+  rc=0; out=$(PATH=$sb:$PATH STUB_STATE=${4:-activating} STUB_AGE=$2 STUB_LOG=$3 sh "$probe" "$pst") || rc=$?
+  test "$rc" = "$1" || { echo "probe(start-pending $2s log=$3 ${4:-activating}): exit $rc, want $1: $out"; exit 1; }
+}
+rm -f "$pst/stop-requested"
+pp 0 1000 0
+echo 0 > "$pst/start-pending"
+pp 0 1000 1
+pp 0 100 0
+pp 1 1000 0
+pp 1 4000 1
+pp 0 1000 1 active
+pp 1 1000 0 active
+# A deliberately stopped gateway is not a slow start, even with the marker.
+pp 0 4000 0 inactive
+# A settled gateway (start-pending cleared) is not checked for progress.
+rm -f "$pst/start-pending"
+pp 0 4000 0
+
 # The state directory comes from the argument only: a same-named environment
 # variable must not redirect the probe to a directory holding a marker.
 alt=/tmp/probe-alt; rm -rf "$alt"; mkdir -p "$alt"; echo "$inv1" > "$alt/stop-requested"

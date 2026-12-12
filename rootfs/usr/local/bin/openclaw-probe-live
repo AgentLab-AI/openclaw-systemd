@@ -13,7 +13,8 @@
 # must not cause a restart loop. A gateway held
 # stopped by a failed fail-closed repair (repair-blocked, see
 # repair-if-needed) also passes: a container restart cannot fix that, and the
-# operator needs the container up to repair it.
+# operator needs the container up to repair it. A start that has not become
+# healthy fails once it stops progressing (see the end of this file).
 s=$(timeout 5 systemctl is-system-running 2>/dev/null)
 case "$s" in running|degraded|starting|initializing) ;; *) echo "system=$s"; exit 1 ;; esac
 [ "$(systemctl is-active user@1000.service)" = "active" ] || { echo "user@1000 not active"; exit 1; }
@@ -61,4 +62,17 @@ fi
 # No answer at all means the user manager cannot be queried, which native
 # commands would also hit; do not report healthy.
 [ -n "$g" ] || { echo "gateway state unknown (user manager not answering)"; exit 1; }
+# A start that has not become healthy yet (start-pending is cleared by
+# mark-healthy once /healthz answers) must keep progressing. The Kubernetes
+# startup probe stops running after its first pass, and a progressing start
+# passes it at once, so without this a start that then hangs would never be
+# restarted. openclaw-probe-startup applies the same limits: 10 minutes without
+# journal output, or 60 minutes in total. An intentionally stopped gateway
+# ("inactive") and a repair's maintenance window still pass.
+case "$g" in
+  activating|active)
+    if [ -e "$state/start-pending" ]; then
+      out=$(sh "$(dirname "$0")/openclaw-probe-startup" "$state/../..") || { echo "start not progressing: $out"; exit 1; }
+    fi ;;
+esac
 exit 0
