@@ -98,7 +98,7 @@ want 1 empty-timestamp STUB_JOURNAL=1
 printf '%s\n' '#!/bin/sh' 'echo ActiveState=active' 'echo "ActiveEnterTimestamp=Sat 2020-01-01 00:00:00 UTC"' > "$sb/systemctl"
 want 1 formatted-old-timestamp STUB_JOURNAL=1
 
-echo "== the probe never hangs on a stuck systemctl or journalctl"
+echo "== the probe never hangs on a stuck systemctl or journalctl (under 15s)"
 printf '%s\n' '#!/bin/sh' 'exec sleep 60' > "$sb/systemctl"
 s=$(date +%s)
 want 1 hung-systemctl
@@ -107,7 +107,12 @@ want 1 hung-systemctl
 printf '%s\n' '#!/bin/sh' 'echo ActiveState=active' "echo ActiveEnterTimestamp=@\$(( \$(date +%s) - 1000 ))" > "$sb/systemctl"
 printf '%s\n' '#!/bin/sh' 'exec sleep 60' > "$sb/journalctl"
 s=$(date +%s)
-want 1 hung-journalctl
+# A timed-out journal query is not evidence of silence: pass, within the limit.
+want 0 hung-journalctl
 [ $(( $(date +%s) - s )) -lt 15 ] || die "hung journalctl held the probe for over 15s"
+
+# ...but the 60 minute limit still applies to it.
+printf '%s\n' '#!/bin/sh' 'echo ActiveState=active' "echo ActiveEnterTimestamp=@\$(( \$(date +%s) - 4000 ))" > "$sb/systemctl"
+want 1 hung-journalctl-over-limit
 
 echo "startup probe tests passed"

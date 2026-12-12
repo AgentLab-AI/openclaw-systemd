@@ -27,23 +27,24 @@
 # Arguments (only the tests and the Helm release pass any):
 #   $1  the .openclaw directory   default /home/openclaw/.openclaw
 #   $2  health URL               default http://127.0.0.1:18789/healthz
-# Every external command has a timeout, so the probe never hangs.
+# Every external command has a timeout, so the probe never hangs; the whole
+# probe stays within 15 seconds (4 + 2 + 4 + 1 + 4).
 home=${1:-/home/openclaw/.openclaw}
 url=${2:-http://127.0.0.1:18789/healthz}
 PROGRESS_SECS=600
 MAX_START_SECS=3600
 
-if timeout 6 curl -fsS -m 4 -o /dev/null "$url" 2>/dev/null; then
+if timeout 4 curl -fsS -m 3 -o /dev/null "$url" 2>/dev/null; then
   echo "gateway healthy"; exit 0
 fi
 
 m=$home/MAINTENANCE
-if [ -f "$m" ] && [ -n "$(timeout 5 find "$m" -mmin -240 -print -quit 2>/dev/null)" ]; then
+if [ -f "$m" ] && [ -n "$(timeout 2 find "$m" -mmin -240 -print -quit 2>/dev/null)" ]; then
   echo "maintenance marker present"; exit 0
 fi
 
 gw() {
-  timeout 5 setpriv --reuid=1000 --regid=1000 --init-groups -- env \
+  timeout 4 setpriv --reuid=1000 --regid=1000 --init-groups -- env \
     XDG_RUNTIME_DIR=/run/user/1000 \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
     systemctl --user "$@" openclaw-gateway.service 2>/dev/null
@@ -58,7 +59,7 @@ esac
 # --timestamp=unix prints "@<epoch>"; accept a formatted date as a fallback.
 case "$stamp" in
   @[0-9]*) since=${stamp#@} ;;
-  ?*) since=$(timeout 5 date -d "$stamp" +%s 2>/dev/null) ;;
+  ?*) since=$(timeout 1 date -d "$stamp" +%s 2>/dev/null) ;;
   *) since= ;;
 esac
 case "$since" in ''|*[!0-9]*) echo "gateway $state but its start time is unknown"; exit 1 ;; esac
@@ -69,9 +70,15 @@ fi
 if [ "$age" -lt "$PROGRESS_SECS" ]; then
   echo "gateway $state, started ${age}s ago"; exit 0
 fi
-last=$(timeout 5 journalctl _SYSTEMD_USER_UNIT=openclaw-gateway.service --since "-$((PROGRESS_SECS / 60))min" \
+last=$(timeout 4 journalctl _SYSTEMD_USER_UNIT=openclaw-gateway.service --since "-$((PROGRESS_SECS / 60))min" \
   -n 1 -q --no-pager -o cat 2>/dev/null)
+jrc=$?
 if [ -n "$last" ]; then
   echo "gateway $state for ${age}s, still logging"; exit 0
+fi
+# A query that timed out (a slow journal on a busy volume, which is when slow
+# starts happen) says nothing about silence; the 60 minute limit still applies.
+if [ "$jrc" = 124 ]; then
+  echo "gateway $state for ${age}s, journal query timed out; not counted as silence"; exit 0
 fi
 echo "gateway $state for ${age}s but silent for ${PROGRESS_SECS}s"; exit 1
