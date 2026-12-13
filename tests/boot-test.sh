@@ -317,8 +317,13 @@ exit 99"
 
 echo "== simulate a start that never became healthy"
 docker run --rm -v "$vol:/home/openclaw" --entrypoint sh "$img" -c '
-  echo 0 > /home/openclaw/.openclaw/state/openclaw-systemd/start-pending
-  chown 1000:1000 /home/openclaw/.openclaw/state/openclaw-systemd/start-pending
+  d=/home/openclaw/.openclaw/state/openclaw-systemd
+  echo 0 > $d/start-pending
+  # The halt above stopped the gateway on request, which the next start would
+  # (rightly) treat as interrupted. A failed start is one no stop was recorded
+  # for: point the start record at an invocation that never was stopped.
+  echo 00000000000000000000000000000000 > $d/start-invocation
+  chown 1000:1000 $d/start-pending $d/start-invocation
 '
 
 echo "== second boot (unit already on the volume, fresh /run)"

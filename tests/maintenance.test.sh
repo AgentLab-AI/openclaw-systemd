@@ -631,4 +631,48 @@ echo "$out" | grep -q 'running doctor --fix (forced' || die "retry did not run a
 printf 'version=%s\nmode=closed\npid=%s\npidstart=\n' "$v" $$ > "$st/repair-in-progress"
 if HOME=$H PATH=$t/rtbin:$PATH "$rt" >/dev/null 2>&1; then die "retry must refuse while a repair is running"; fi
 
+echo "== a start that ended on a requested stop is interrupted, not failed"
+# Start A arms start-pending and records its invocation. ExecStop
+# (mark-stop-requested) wrote A's ID to stop-requested when it was stopped.
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+[ "$(cat "$st/start-pending")" = 0 ] && [ "$(cat "$st/start-invocation")" = inv-A ] || die "start A did not arm and record itself"
+echo inv-A > "$st/stop-requested"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "start after a requested stop failed"
+echo "$out" | grep -q 'ended on a stop request' || die "requested stop not recognised: $out"
+! echo "$out" | grep -q 'running doctor' || die "Doctor ran after a requested stop"
+[ ! -e "$mk" ] && [ ! -e "$st/repair-in-progress" ] && [ ! -e "$st/repair-blocked" ] || die "repair state after a requested stop"
+[ "$(cat "$st/start-pending")" = 0 ] || die "start-pending not cleared and re-armed for start B"
+[ "$(cat "$st/start-invocation")" = inv-B ] || die "start B not recorded"
+
+echo "== a crash or hang (no stop requested) still repairs"
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "failed-start repair must fail open"
+echo "$out" | grep -q 'never became healthy (repair 1 of 2)' || die "crash not repaired: $out"
+[ "$(cat "$st/start-pending")" = 1 ] || die "attempt not counted"
+
+echo "== a stale stop-requested from an older start does not mask a failure"
+fresh
+echo inv-OLD > "$st/stop-requested"
+rr fail INVOCATION_ID=inv-A >/dev/null
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "failed-start repair must fail open"
+echo "$out" | grep -q 'never became healthy (repair 1 of 2)' || die "stale stop request masked a failed start: $out"
+! echo "$out" | grep -q 'ended on a stop request' || die "stale stop request accepted"
+
+echo "== no recorded invocation (first start on this image) behaves as before"
+fresh; echo 0 > "$st/start-pending"; echo inv-A > "$st/stop-requested"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "failed-start repair must fail open"
+echo "$out" | grep -q 'never became healthy (repair 1 of 2)' || die "missing start-invocation must not excuse a failed start: $out"
+
+echo "== a stop request does not excuse a failure that was already counted"
+fresh; echo 1 > "$st/start-pending"; echo inv-A > "$st/start-invocation"; echo inv-A > "$st/stop-requested"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "failed-start repair must fail open"
+echo "$out" | grep -q 'repair 2 of 2' || die "counted failure was forgiven: $out"
+
+echo "== a requested stop never overrides an upgrade or forced repair"
+fresh; echo 2026.1.1 > "$st/repaired-version"; echo 0 > "$st/start-pending"; echo inv-A > "$st/start-invocation"; echo inv-A > "$st/stop-requested"
+out=$(rr ok INVOCATION_ID=inv-B 2>&1) || die "upgrade repair failed"
+echo "$out" | grep -q "running doctor --fix (upgrade 2026.1.1 -> $v)" || die "upgrade skipped after a requested stop: $out"
+
 echo "maintenance tests passed"

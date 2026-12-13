@@ -69,11 +69,18 @@ HARD_CAP_SECS=${OPENCLAW_SYSTEMD_TEST_HARD_CAP_SECS:-10800}
 PROGRESS_SECS=${OPENCLAW_SYSTEMD_TEST_PROGRESS_SECS:-1800}
 HEARTBEAT_SECS=${OPENCLAW_SYSTEMD_TEST_HEARTBEAT_SECS:-60}
 TICK_SECS=${OPENCLAW_SYSTEMD_TEST_TICK:-1}
-# How long the marker covers the gateway coming up after a good repair.
-READY_SECS=${OPENCLAW_SYSTEMD_TEST_READY_SECS:-1800}
+# How long the marker covers the gateway coming up after a good repair. Longer
+# than the 60 minute startup ceiling the Kubernetes startup probe allows
+# (openclaw-probe-startup), so a slow but progressing start is still waited for.
+READY_SECS=${OPENCLAW_SYSTEMD_TEST_READY_SECS:-3900}
 state=${HOME:?HOME not set}/.openclaw/state/openclaw-systemd
 stamp=$state/repaired-version
 pending=$state/start-pending
+# The InvocationID of the start that last armed (or kept) start-pending, and
+# the one mark-stop-requested writes when a stop is requested. Matching them
+# tells an interrupted start from a failed one (see below).
+startinv=$state/start-invocation
+stopreq=$state/stop-requested
 force=$state/force-repair
 blocked=$state/repair-blocked
 inprog=$state/repair-in-progress
@@ -110,6 +117,15 @@ if [ -z "$current" ]; then
   log "cannot read the OpenClaw version from /app/package.json"
   exit 1
 fi
+# Remember which invocation this start is, replacing the previous one's. Read
+# the previous one first: it is the start whose outcome start-pending describes.
+# Written atomically; losing it only disables the interrupted-start check below.
+prev_inv=$(head -n1 "$startinv" 2>/dev/null || true)
+if [ -n "${INVOCATION_ID:-}" ]; then
+  { echo "$INVOCATION_ID" > "$startinv.tmp" && mv -f "$startinv.tmp" "$startinv"; } \
+    || { rm -f "$startinv.tmp" 2>/dev/null; log "warning: could not record the start invocation in $startinv"; }
+fi
+
 # A previous repair that never reached its end. Its owner is gone, so Doctor
 # was killed mid-run (and possibly left state half-converted). Do not run it
 # again on systemd's automatic restart. The record is written before anything
@@ -208,6 +224,21 @@ attempts=0
 if [ -e "$pending" ]; then
   attempts=$(cat "$pending" 2>/dev/null || true)
   case "$attempts" in ''|*[!0-9]*) attempts=0 ;; esac
+fi
+
+# A start that ended because a stop was requested (the kubelet killing the
+# container, `openclaw gateway stop`, a node drain) was interrupted, not failed:
+# nothing says the gateway could not have become healthy, so it must not cost a
+# Doctor run. mark-stop-requested (ExecStop) records the InvocationID of a
+# stopped unit; only a record naming the SAME invocation that armed
+# start-pending counts, so a stale one from an older start never masks a later
+# crash or hang (those get a new invocation and no ExecStop record). Only a
+# first failure is excused (attempts=0): once a repair was already counted, an
+# earlier real failure is on record and the usual cap applies.
+if [ -e "$pending" ] && [ "$attempts" -eq 0 ] && [ -n "$prev_inv" ] \
+   && [ "$(head -n1 "$stopreq" 2>/dev/null)" = "$prev_inv" ]; then
+  log "previous start (invocation $prev_inv) ended on a stop request, not a failure; not repairing"
+  rm -f "$pending"
 fi
 
 reason=

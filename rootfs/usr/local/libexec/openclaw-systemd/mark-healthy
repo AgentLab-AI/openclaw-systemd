@@ -29,7 +29,8 @@ set -u
 state=${HOME:?HOME not set}/.openclaw/state/openclaw-systemd
 port=${OPENCLAW_GATEWAY_PORT:-18789}
 # Test hook: shorten the wait. Never set in production.
-wait_secs=${OPENCLAW_SYSTEMD_TEST_READY_SECS:-1800}
+# 65 minutes: covers the 60 minute startup ceiling of openclaw-probe-startup.
+wait_secs=${OPENCLAW_SYSTEMD_TEST_READY_SECS:-3900}
 tick=${OPENCLAW_SYSTEMD_TEST_TICK:-2}
 here=$(dirname "$0")
 # shellcheck source=maintenance.sh
