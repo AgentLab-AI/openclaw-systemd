@@ -326,18 +326,26 @@ pp 0 4000 0
 # End to end: a stalled start leaves a marker naming that start (read from
 # start-invocation) before openclaw-probe-live fails; a healthy-looking start
 # and an ordinary failure leave none.
-rm -f "$pst/start-pending" "$pst/stall-marker"
-echo 0 > "$pst/start-pending"; echo "$inv2" > "$pst/start-invocation"
-pp 0 1000 1
-test ! -e "$pst/stall-marker"
-pp 1 1000 0
-test "$(cat "$pst/stall-marker")" = "$inv2"
-rm -f "$pst/stall-marker"
-pp 1 4000 1
-test "$(cat "$pst/stall-marker")" = "$inv2"
-rm -f "$pst/stall-marker" "$pst/start-pending" "$pst/start-invocation"
+# probe-live derives the home as <state>/../.., so use the real layout here.
+plh=/tmp/pl-home; pls=$plh/state/openclaw-systemd
+rm -rf "$plh"; mkdir -p "$pls"
+pq() { # pq <exit> <age> <logging 0|1>
+  rc=0; out=$(PATH=$sb:$PATH STUB_STATE=activating STUB_AGE=$2 STUB_LOG=$3 sh "$probe" "$pls") || rc=$?
+  test "$rc" = "$1" || { echo "probe(stall $2s log=$3): exit $rc, want $1: $out"; exit 1; }
+}
+echo 0 > "$pls/start-pending"; echo "$inv2" > "$pls/start-invocation"
+pq 0 1000 1
+test ! -e "$pls/stall-marker"
+pq 1 1000 0
+test "$(cat "$pls/stall-marker")" = "$inv2"
+rm -f "$pls/stall-marker"
+pq 1 4000 1
+test "$(cat "$pls/stall-marker")" = "$inv2"
+rm -f "$pls/stall-marker" "$pls/start-pending" "$pls/start-invocation"
+echo "$inv1" > "$pst/stop-requested"
 want 1 failed "$inv1" dependency
-test ! -e "$pst/stall-marker"
+test ! -e "$pst/stall-marker" && test ! -e "$pls/stall-marker"
+rm -rf "$plh"
 # The marker and its consumers ship in the image, and clearing is wired.
 grep -q 'stall-marker' /usr/local/bin/openclaw-probe-startup
 grep -q 'stall-marker' /usr/local/libexec/openclaw-systemd/repair-if-needed
