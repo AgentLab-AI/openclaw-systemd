@@ -675,4 +675,55 @@ fresh; echo 2026.1.1 > "$st/repaired-version"; echo 0 > "$st/start-pending"; ech
 out=$(rr ok INVOCATION_ID=inv-B 2>&1) || die "upgrade repair failed"
 echo "$out" | grep -q "running doctor --fix (upgrade 2026.1.1 -> $v)" || die "upgrade skipped after a requested stop: $out"
 
+echo "== a probe-kill stall: stop-requested AND a stall marker for the same start still repairs"
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+echo inv-A > "$st/stop-requested"; echo inv-A > "$st/stall-marker"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "failed-start repair must fail open"
+echo "$out" | grep -q 'never became healthy (repair 1 of 2)' || die "probe-kill stall not repaired: $out"
+echo "$out" | grep -q 'running doctor' || die "Doctor did not run after a probe-kill stall: $out"
+! echo "$out" | grep -q 'ended on a stop request' || die "stall treated as a requested stop"
+[ ! -e "$st/stall-marker" ] || die "repair-if-needed did not consume the stall marker"
+[ "$(cat "$st/start-pending")" = 1 ] || die "stalled start's repair not counted"
+
+echo "== a drain or requested stop with no stall marker still gets no Doctor"
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+echo inv-A > "$st/stop-requested"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "start after a drain failed"
+! echo "$out" | grep -q 'running doctor' || die "Doctor ran after a drain: $out"
+
+echo "== a stale stall marker from an older start is ignored and consumed"
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+echo inv-A > "$st/stop-requested"; echo inv-OLD > "$st/stall-marker"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "start after a drain failed"
+! echo "$out" | grep -q 'running doctor' || die "a stale stall marker forced Doctor: $out"
+echo "$out" | grep -q 'ended on a stop request' || die "stale stall marker hid the requested stop: $out"
+[ ! -e "$st/stall-marker" ] || die "stale stall marker not consumed"
+# A stall marker alone (no stop request) is just a failed start, repaired once.
+fresh
+rr fail INVOCATION_ID=inv-A >/dev/null
+echo inv-A > "$st/stall-marker"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "start failed"
+[ "$(echo "$out" | grep -c 'running doctor')" = 1 ] || die "stall marker without stop request: $out"
+
+echo "== a stall marker does not forgive an already counted failure or change forced/upgrade repairs"
+fresh; echo 1 > "$st/start-pending"; echo inv-A > "$st/start-invocation"; echo inv-A > "$st/stop-requested"; echo inv-A > "$st/stall-marker"
+out=$(rr fail INVOCATION_ID=inv-B 2>&1) || die "start failed"
+echo "$out" | grep -q 'repair 2 of 2' || die "counted failure miscounted with a stall marker: $out"
+fresh; echo 2026.1.1 > "$st/repaired-version"; echo 0 > "$st/start-pending"; echo inv-A > "$st/start-invocation"; echo inv-A > "$st/stall-marker"
+out=$(rr ok INVOCATION_ID=inv-B 2>&1) || die "upgrade repair failed"
+echo "$out" | grep -q "running doctor --fix (upgrade" || die "upgrade changed by a stall marker: $out"
+[ ! -e "$st/stall-marker" ] || die "stall marker survived an upgrade repair"
+
+echo "== mark-healthy clears the stall marker when /healthz answers"
+fresh; echo 0 > "$st/start-pending"; echo inv-A > "$st/stall-marker"; touch "$sb/healthz"
+OPENCLAW_SYSTEMD_TEST_READY_SECS=2 OPENCLAW_SYSTEMD_TEST_TICK=1 PATH=$t:$PATH STUB_DIR=$sb HOME=$H "$mh" openclaw-gateway.service >/dev/null
+[ ! -e "$st/start-pending" ] && [ ! -e "$st/stall-marker" ] || die "mark-healthy left start-pending or the stall marker"
+# not healthy: the marker stays
+fresh; echo 0 > "$st/start-pending"; echo inv-A > "$st/stall-marker"
+OPENCLAW_SYSTEMD_TEST_READY_SECS=2 OPENCLAW_SYSTEMD_TEST_TICK=1 PATH=$t:$PATH STUB_DIR=$sb HOME=$H "$mh" openclaw-gateway.service >/dev/null
+[ -e "$st/stall-marker" ] || die "mark-healthy cleared the stall marker without /healthz"
+
 echo "maintenance tests passed"

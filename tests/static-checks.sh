@@ -323,6 +323,25 @@ pp 0 4000 0 inactive
 rm -f "$pst/start-pending"
 pp 0 4000 0
 
+# End to end: a stalled start leaves a marker naming that start (read from
+# start-invocation) before openclaw-probe-live fails; a healthy-looking start
+# and an ordinary failure leave none.
+rm -f "$pst/start-pending" "$pst/stall-marker"
+echo 0 > "$pst/start-pending"; echo "$inv2" > "$pst/start-invocation"
+pp 0 1000 1
+test ! -e "$pst/stall-marker"
+pp 1 1000 0
+test "$(cat "$pst/stall-marker")" = "$inv2"
+rm -f "$pst/stall-marker"
+pp 1 4000 1
+test "$(cat "$pst/stall-marker")" = "$inv2"
+rm -f "$pst/stall-marker" "$pst/start-pending" "$pst/start-invocation"
+want 1 failed "$inv1" dependency
+test ! -e "$pst/stall-marker"
+# The marker and its consumers ship in the image, and clearing is wired.
+grep -q 'stall-marker' /usr/local/bin/openclaw-probe-startup
+grep -q 'stall-marker' /usr/local/libexec/openclaw-systemd/repair-if-needed
+grep -q 'stall-marker' /usr/local/libexec/openclaw-systemd/mark-healthy
 # The state directory comes from the argument only: a same-named environment
 # variable must not redirect the probe to a directory holding a marker.
 alt=/tmp/probe-alt; rm -rf "$alt"; mkdir -p "$alt"; echo "$inv1" > "$alt/stop-requested"

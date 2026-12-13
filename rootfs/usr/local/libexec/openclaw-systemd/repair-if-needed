@@ -81,6 +81,12 @@ pending=$state/start-pending
 # tells an interrupted start from a failed one (see below).
 startinv=$state/start-invocation
 stopreq=$state/stop-requested
+# Written by openclaw-probe-startup when it decides a start has stalled (10
+# minutes without progress, or over 60 in total), before kubelet kills the
+# container. Holds that start's InvocationID. The kill runs ExecStop, which
+# records a requested stop for the same start, so without this marker a probe
+# kill looks like a drain and a start that keeps stalling never gets Doctor.
+stallmark=$state/stall-marker
 force=$state/force-repair
 blocked=$state/repair-blocked
 inprog=$state/repair-in-progress
@@ -235,10 +241,21 @@ fi
 # crash or hang (those get a new invocation and no ExecStop record). Only a
 # first failure is excused (attempts=0): once a repair was already counted, an
 # earlier real failure is on record and the usual cap applies.
+# A stall marker naming the same start overrides that: the probe killed a start
+# that had stopped progressing, which is a failure. It is consumed here either
+# way, so an old one never outlives the start it names (and an ID that does not
+# match the pending start is ignored).
+stalled=
+[ -n "$prev_inv" ] && [ "$(head -n1 "$stallmark" 2>/dev/null)" = "$prev_inv" ] && stalled=1
+rm -f "$stallmark"
 if [ -e "$pending" ] && [ "$attempts" -eq 0 ] && [ -n "$prev_inv" ] \
    && [ "$(head -n1 "$stopreq" 2>/dev/null)" = "$prev_inv" ]; then
-  log "previous start (invocation $prev_inv) ended on a stop request, not a failure; not repairing"
-  rm -f "$pending"
+  if [ -n "$stalled" ]; then
+    log "previous start (invocation $prev_inv) was stopped after the probe found it stalled; treating it as a failure"
+  else
+    log "previous start (invocation $prev_inv) ended on a stop request, not a failure; not repairing"
+    rm -f "$pending"
+  fi
 fi
 
 reason=

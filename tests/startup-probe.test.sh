@@ -92,6 +92,44 @@ for s in inactive failed deactivating reloading; do
 done
 want 1 no-user-manager STUB_NOBUS=1 STUB_STATE=active
 
+echo "== a stall decision writes the stall marker; nothing else does"
+sd=$home/state/openclaw-systemd
+mkdir -p "$sd"
+echo inv-S > "$sd/start-invocation"
+marked() { [ -f "$sd/stall-marker" ] && [ "$(cat "$sd/stall-marker")" = "$1" ] && [ ! -e "$sd/stall-marker.tmp" ]; }
+# 10 minutes of silence
+rm -f "$sd/stall-marker"
+want 1 stall-silent STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+marked inv-S || die "silent stall did not write the marker"
+# over 60 minutes in total, even while logging
+rm -f "$sd/stall-marker"
+want 1 stall-limit STUB_STATE=activating STUB_EXIT=4000 STUB_JOURNAL=1
+marked inv-S || die "60 minute stall did not write the marker"
+# not a stall: every other exit, passing or failing
+rm -f "$sd/stall-marker"
+want 0 ok-healthz STUB_HEALTHZ=1 STUB_STATE=failed
+want 0 ok-progressing STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=1
+want 0 ok-fresh STUB_STATE=activating STUB_EXIT=30 STUB_JOURNAL=0
+for s in inactive failed deactivating reloading; do
+  want 1 "nostall-$s" STUB_STATE=$s STUB_ENTER=1500 STUB_EXIT=1500 STUB_JOURNAL=0
+done
+want 1 nostall-no-bus STUB_NOBUS=1 STUB_STATE=active
+touch -d '5 hours ago' "$home/MAINTENANCE"
+want 1 nostall-stale-maintenance STUB_STATE=inactive
+rm -f "$home/MAINTENANCE"
+[ ! -e "$sd/stall-marker" ] || die "a non-stall probe result wrote the stall marker"
+# best effort: no recorded start, or an unwritable state dir, never changes the result
+rm -f "$sd/start-invocation"
+want 1 stall-no-invocation STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+[ ! -e "$sd/stall-marker" ] || die "marker written without a known start"
+echo inv-S > "$sd/start-invocation"
+chmod 555 "$sd"
+want 1 stall-unwritable STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+chmod 755 "$sd"
+[ ! -e "$sd/stall-marker" ] && [ ! -e "$sd/stall-marker.tmp" ] || { [ "$(id -u)" = 0 ] || die "marker written into an unwritable dir"; }
+rm -f "$sd/stall-marker" "$sd/stall-marker.tmp"
+rm -rf "$sd"
+
 echo "== unusable timestamps fail instead of passing"
 printf '%s\n' '#!/bin/sh' 'echo ActiveState=active' 'echo ActiveEnterTimestamp=' > "$sb/systemctl"
 want 1 empty-timestamp STUB_JOURNAL=1

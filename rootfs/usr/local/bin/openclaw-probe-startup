@@ -34,6 +34,25 @@ url=${2:-http://127.0.0.1:18789/healthz}
 PROGRESS_SECS=600
 MAX_START_SECS=3600
 
+# A stall decision (and only that: never an ordinary "not answering yet", a
+# state that is not a start, or a failed journal query) records which start
+# stalled BEFORE failing, so the marker is on disk when kubelet kills the
+# container. The container's graceful shutdown runs ExecStop, which records the
+# start as a requested stop; repair-if-needed reads this marker to tell that
+# probe kill from a drain. Content: the start's InvocationID, taken from
+# state/start-invocation (what repair-if-needed wrote for this start and
+# compares against), so it costs no systemctl call and no time. Best effort:
+# tmp + mv, bounded by a timeout, errors discarded; the exit code never depends
+# on it.
+sdir=$home/state/openclaw-systemd
+mark_stall() {
+  _id=$(head -n1 "$sdir/start-invocation" 2>/dev/null)
+  [ -n "$_id" ] || return 0
+  timeout 2 sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' sh "$_id" "$sdir/stall-marker" >/dev/null 2>&1 \
+    || rm -f "$sdir/stall-marker.tmp" >/dev/null 2>&1
+  return 0
+}
+
 if timeout 4 curl -fsS -m 3 -o /dev/null "$url" 2>/dev/null; then
   echo "gateway healthy"; exit 0
 fi
@@ -65,6 +84,7 @@ esac
 case "$since" in ''|*[!0-9]*) echo "gateway $state but its start time is unknown"; exit 1 ;; esac
 age=$(( $(date +%s) - since ))
 if [ "$age" -ge "$MAX_START_SECS" ]; then
+  mark_stall
   echo "gateway still $state after ${age}s (limit ${MAX_START_SECS}s)"; exit 1
 fi
 if [ "$age" -lt "$PROGRESS_SECS" ]; then
@@ -81,4 +101,5 @@ fi
 if [ "$jrc" = 124 ]; then
   echo "gateway $state for ${age}s, journal query timed out; not counted as silence"; exit 0
 fi
+mark_stall
 echo "gateway $state for ${age}s but silent for ${PROGRESS_SECS}s"; exit 1
