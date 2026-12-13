@@ -384,5 +384,36 @@ if [ "$(id -u)" = 0 ]; then
   echo "$out" | grep -q 'CapInh:0000000000000000CapPrm:0000000000000000CapEff:0000000000000000CapBnd:0000000000000000'
 fi
 
+# fd-warning recorder: the preload ships in the image, the drop-in is in the
+# top-level service.d, and fd-trace-env turns the switch file into NODE_OPTIONS.
+g=/usr/local/libexec/openclaw-systemd/fd-trace-env
+pre=/usr/local/libexec/openclaw-systemd/fd-warning-trace.cjs
+fd=/etc/systemd/user/service.d/20-openclaw-gateway-fd-trace.conf
+test -x "$g"; test -f "$pre"
+/usr/local/bin/node --check "$pre"
+grep -qx "ExecStartPre=-$g --clear %n %t/%n.nodeopts.env" "$fd"
+grep -qx "ExecStartPre=-$g %n %t/%n.nodeopts.env" "$fd"
+grep -qx 'EnvironmentFile=-%t/%n.nodeopts.env' "$fd"
+test ! -e /etc/systemd/user/openclaw-gateway.service.d
+fh=/tmp/fh; fo=/tmp/fh.env; fdbg=$fh/.openclaw/debug
+ft() { HOME=$fh NODE_OPTIONS="${1:-}" "$g" openclaw-gateway.service "$fo"; }
+rm -rf $fh $fo; mkdir -p $fdbg; touch $fdbg/.fd-warning-trace.seeded
+# Switch absent: no file, even if a stale one is there.
+echo stale > $fo; ft >/dev/null; test ! -e $fo
+# Switch present: existing value kept, preload appended, idempotent.
+touch $fdbg/fd-warning-trace.on
+ft >/dev/null; test "$(cat $fo)" = "NODE_OPTIONS=\"--require $pre\""
+ft "--max-old-space-size=8 --require $pre" >/dev/null
+test "$(cat $fo)" = "NODE_OPTIONS=\"--max-old-space-size=8 --require $pre\""
+# --clear removes it; other units are untouched.
+HOME=$fh "$g" --clear openclaw-gateway.service "$fo"; test ! -e $fo
+HOME=$fh "$g" dbus.service "$fo"; test ! -e $fo
+# Preload missing: nothing is written (node must never be pointed at it).
+FD_TRACE_PRELOAD=/nonexistent HOME=$fh "$g" openclaw-gateway.service "$fo" >/dev/null; test ! -e $fo
+# First start seeds the switch once; a deleted switch stays deleted.
+rm -rf $fh; ft >/dev/null; test -f $fdbg/fd-warning-trace.on; test -f $fo
+rm $fdbg/fd-warning-trace.on; ft >/dev/null; test ! -e $fdbg/fd-warning-trace.on; test ! -e $fo
+rm -rf $fh $fo
+
 systemd --version | head -1
 echo "static checks passed"
