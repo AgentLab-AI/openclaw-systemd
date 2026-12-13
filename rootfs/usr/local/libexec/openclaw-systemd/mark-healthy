@@ -6,7 +6,9 @@
 #
 #   /healthz answers  clear the start-pending marker that repair-if-needed
 #                     armed. A start that never gets here leaves it, so the
-#                     next start repairs first.
+#                     next start repairs first. Also clears stall-marker (the
+#                     probe's "this start stalled" record, see
+#                     openclaw-probe-startup).
 #   /readyz answers   (200) end the maintenance window: remove
 #                     ~/.openclaw/MAINTENANCE if, and only if, this lifecycle
 #                     owns it for this invocation (see maintenance.sh). An
@@ -55,7 +57,7 @@ cleared=
 while [ "$(date +%s)" -lt "$deadline" ]; do
   if curl -sf -m 3 -o /dev/null "http://127.0.0.1:$port/healthz"; then
     if [ -z "$cleared" ]; then
-      rm -f "$state/start-pending"
+      rm -f "$state/start-pending" "$state/stall-marker"
       cleared=1
       echo "repair: gateway healthy; cleared start-pending"
     fi
