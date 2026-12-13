@@ -41,15 +41,33 @@ MAX_START_SECS=3600
 # start as a requested stop; repair-if-needed reads this marker to tell that
 # probe kill from a drain. Content: the start's InvocationID, taken from
 # state/start-invocation (what repair-if-needed wrote for this start and
-# compares against), so it costs no systemctl call and no time. Best effort:
-# tmp + mv, bounded by a timeout, errors discarded; the exit code never depends
-# on it.
+# compares against), so it costs no systemctl call.
+#
+# SECURITY: this probe runs as ROOT (kubelet exec), but the state directory is
+# on the PVC and owned and writable by uid 1000, which can plant symlinks in
+# it. So every read, create, write and rename of those files happens inside one
+# process that has dropped to uid/gid 1000 with no capabilities; root never
+# opens a path there. Inside it, the temp file is created exclusively in the
+# same directory (mktemp, O_EXCL, never follows a symlink) and renamed over the
+# marker with mv -T, which replaces a planted symlink instead of following it.
+# Flags: --clear-groups (not --init-groups, as for systemctl below: the marker
+# needs no supplementary group, and a group could only add access),
+# --inh-caps=-all and --bounding-set=-all (nothing to regain by exec'ing a
+# setuid binary; the whole thing is one POSIX sh with no capability need).
+# Best effort: one 2s timeout around the whole step (reading the ID is inside
+# it too, so the probe's time budget is unchanged), errors discarded; the exit
+# code never depends on it.
 sdir=$home/state/openclaw-systemd
 mark_stall() {
-  _id=$(head -n1 "$sdir/start-invocation" 2>/dev/null)
-  [ -n "$_id" ] || return 0
-  timeout 2 sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' sh "$_id" "$sdir/stall-marker" >/dev/null 2>&1 \
-    || rm -f "$sdir/stall-marker.tmp" >/dev/null 2>&1
+  timeout 2 setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- sh -c '
+    d=$1
+    id=$(head -n1 "$d/start-invocation" 2>/dev/null)
+    [ -n "$id" ] || exit 0
+    umask 077
+    t=$(mktemp "$d/.stall-marker.XXXXXX") || exit 1
+    trap "rm -f \"$t\"" EXIT TERM
+    printf "%s\n" "$id" > "$t" && mv -T -f "$t" "$d/stall-marker"
+  ' sh "$sdir" >/dev/null 2>&1
   return 0
 }
 

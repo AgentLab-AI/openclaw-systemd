@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { prepareTempAncestors } from '../rootfs/usr/local/libexec/openclaw-systemd/prepare-temp-ancestors.mjs';
 const uid = process.getuid();
@@ -38,4 +39,16 @@ test('rejects symlink and dangling symlink without changing target',()=>fixture(
 }));
 test('rejects non-directory',()=>fixture(home=>{
  fs.writeFileSync(path.join(home,'.cache'),'keep'); assert.throws(()=>prepareTempAncestors(home,uid),/Refusing/);
+}));
+test('prune-service-env leaves a symlinked env file and its target alone',()=>fixture(home=>{
+ const target=path.join(home,'victim'); fs.writeFileSync(target,'SECRET=keep\nK8S=old\n');
+ const link=path.join(home,'gateway.systemd.env'); fs.symlinkSync(target,link);
+ const r=spawnSync(process.execPath,[path.join(import.meta.dirname,'../rootfs/usr/local/libexec/openclaw-systemd/prune-service-env.mjs'),link],{env:{...process.env,K8S:'new'},encoding:'utf8'});
+ assert.equal(r.status,0); assert.match(r.stdout,/not a regular file/);
+ assert.equal(fs.readFileSync(target,'utf8'),'SECRET=keep\nK8S=old\n'); assert.ok(fs.lstatSync(link).isSymbolicLink());
+}));
+test('prune-service-env still prunes a regular file and keeps mode 0600',()=>fixture(home=>{
+ const f=path.join(home,'gateway.systemd.env'); fs.writeFileSync(f,'KEEP=1\nK8S=old\n');
+ const r=spawnSync(process.execPath,[path.join(import.meta.dirname,'../rootfs/usr/local/libexec/openclaw-systemd/prune-service-env.mjs'),f],{env:{...process.env,K8S:'new'},encoding:'utf8'});
+ assert.equal(r.status,0); assert.equal(fs.readFileSync(f,'utf8'),'KEEP=1\n'); assert.equal(mode(f),0o600);
 }));
