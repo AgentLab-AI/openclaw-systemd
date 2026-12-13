@@ -17,10 +17,21 @@ cat > "$sb/curl" <<'EOS'
 #!/bin/sh
 [ "${STUB_HEALTHZ:-0}" = 1 ]
 EOS
-cat > "$sb/setpriv" <<'EOS'
+# setpriv stub: logs every call's flags to $t/setpriv.log. The stall marker's
+# privilege drop (--clear-groups) is delegated to the REAL setpriv when the test
+# runs as root (CI), so the write really happens as uid 1000; as an ordinary
+# user it just runs the command. Every other call only drops the flags.
+sp_log=$t/setpriv.log
+: > "$sp_log"
+cat > "$sb/setpriv" <<EOS
 #!/bin/sh
-while [ "$1" != -- ]; do shift; done; shift; exec "$@"
+echo "\$*" >> "$sp_log"
+case " \$* " in
+  *" --clear-groups "*) [ "\$(id -u)" != 0 ] || exec /usr/bin/setpriv "\$@" ;;
+esac
+while [ "\$1" != -- ]; do shift; done; shift; exec "\$@"
 EOS
+if [ "$(id -u)" = 0 ]; then chmod 755 "$t" "$sb"; fi
 # STUB_STATE, STUB_ENTER and STUB_EXIT are the unit's ActiveState and the ages
 # in seconds of ActiveEnterTimestamp / InactiveExitTimestamp.
 cat > "$sb/systemctl" <<'EOS'
@@ -95,7 +106,10 @@ want 1 no-user-manager STUB_NOBUS=1 STUB_STATE=active
 echo "== a stall decision writes the stall marker; nothing else does"
 sd=$home/state/openclaw-systemd
 mkdir -p "$sd"
+# the state dir is uid 1000's, as on the PVC (only matters when run as root)
+if [ "$(id -u)" = 0 ]; then chmod 755 "$home" "$home/state"; chown 1000:1000 "$sd"; fi
 echo inv-S > "$sd/start-invocation"
+chmod 644 "$sd/start-invocation"
 marked() { [ -f "$sd/stall-marker" ] && [ "$(cat "$sd/stall-marker")" = "$1" ] && [ ! -e "$sd/stall-marker.tmp" ]; }
 # 10 minutes of silence
 rm -f "$sd/stall-marker"
@@ -118,6 +132,45 @@ touch -d '5 hours ago' "$home/MAINTENANCE"
 want 1 nostall-stale-maintenance STUB_STATE=inactive
 rm -f "$home/MAINTENANCE"
 [ ! -e "$sd/stall-marker" ] || die "a non-stall probe result wrote the stall marker"
+
+echo "== the marker is written as uid 1000 with no capabilities and no groups"
+: > "$sp_log"
+rm -f "$sd/stall-marker"
+want 1 stall-identity STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+marked inv-S || die "identity case did not write the marker"
+grep -qxF -e '--reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- sh -c' "$sp_log" \
+  || grep -q -e '^--reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- sh -c ' "$sp_log" \
+  || die "marker write did not go through the uid 1000 no-capability setpriv: $(cat "$sp_log")"
+if [ "$(id -u)" = 0 ]; then
+  [ "$(stat -c %u "$sd/stall-marker")" = 1000 ] || die "marker is not owned by uid 1000"
+fi
+rm -f "$sd/stall-marker"
+
+echo "== a planted symlink never lets the probe write through it"
+secret=$t/rootfile
+echo ORIGINAL > "$secret"
+for plant in stall-marker.tmp stall-marker; do
+  rm -f "$sd/stall-marker" "$sd/stall-marker.tmp"
+  ln -s "$secret" "$sd/$plant"
+  want 1 "stall-planted-$plant" STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+  [ "$(cat "$secret")" = ORIGINAL ] || die "planted $plant: the link target was modified"
+  [ -f "$sd/stall-marker" ] && [ ! -L "$sd/stall-marker" ] && [ "$(cat "$sd/stall-marker")" = inv-S ] \
+    || die "planted $plant: marker is not a regular file holding the ID"
+done
+rm -f "$sd/stall-marker" "$sd/stall-marker.tmp"
+# a planted start-invocation must not let the probe copy a file it cannot read
+# as uid 1000 into the (uid 1000 readable) marker. Only meaningful as root.
+if [ "$(id -u)" = 0 ]; then
+  echo SECRET > "$secret"; chmod 600 "$secret"
+  rm -f "$sd/start-invocation"; ln -s "$secret" "$sd/start-invocation"
+  want 1 stall-planted-invocation STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0
+  [ ! -e "$sd/stall-marker" ] || die "root read a planted start-invocation into the marker"
+  rm -f "$sd/start-invocation"; echo inv-S > "$sd/start-invocation"; chmod 644 "$sd/start-invocation"
+fi
+ls "$sd" | grep -q '^\.stall-marker' && die "temp files left behind" || true
+ls -A "$sd" | grep -q '^\.stall-marker\.' && die "temp files left behind"
+rm -f "$secret"
+
 # best effort: no recorded start, or an unwritable state dir, never changes the result
 rm -f "$sd/start-invocation"
 want 1 stall-no-invocation STUB_STATE=active STUB_ENTER=1500 STUB_JOURNAL=0

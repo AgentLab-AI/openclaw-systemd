@@ -61,8 +61,21 @@ fi
 #    shared access and setgid while preventing sibling replacement.
 node /usr/local/libexec/openclaw-systemd/prepare-temp-ancestors.mjs
 # The user unit directory itself must not be group- or world-writable.
-install -d -o node -g node -m 0755 $HOME_DIR/.config $HOME_DIR/.config/systemd
-install -d -o node -g node -m 0700 $HOME_DIR/.config/systemd/user
+#    These live on the PVC, where uid 1000 can plant symlinks, and this script
+#    is root: create and chmod them as uid 1000 (no capabilities), never as
+#    root with chown, which would follow a planted link. A planted symlink is
+#    refused.
+as_node() {
+  setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- "$@"
+}
+if [ -L "$HOME_DIR/.config" ] || [ -L "$HOME_DIR/.config/systemd" ] || [ -L "$HOME_DIR/.config/systemd/user" ]; then
+  log "WARNING: a symlink in $HOME_DIR/.config/systemd/user; refusing to touch it"
+else
+  as_node mkdir -p "$HOME_DIR/.config/systemd/user" \
+    && as_node chmod 0755 "$HOME_DIR/.config" "$HOME_DIR/.config/systemd" \
+    && as_node chmod 0700 "$HOME_DIR/.config/systemd/user" \
+    || log "WARNING: could not prepare $HOME_DIR/.config/systemd/user as uid 1000"
+fi
 
 # 6. `openclaw gateway install` copies some provider keys from the installing
 #    shell into $STATE_DIR/gateway.systemd.env on the state volume. That file
@@ -71,7 +84,9 @@ install -d -o node -g node -m 0700 $HOME_DIR/.config/systemd/user
 #    supplies is stripped here; keys Kubernetes does NOT supply are durable
 #    settings made through OpenClaw and are kept. A file that is not plain
 #    KEY=value lines is left untouched rather than risk corrupting it.
-node /usr/local/libexec/openclaw-systemd/prune-service-env.mjs "$STATE_DIR/gateway.systemd.env"
+#    The file is on the PVC (uid 1000 can plant a symlink there), so this runs
+#    as uid 1000 with no capabilities, never as root.
+as_node node /usr/local/libexec/openclaw-systemd/prune-service-env.mjs "$STATE_DIR/gateway.systemd.env"
 
 # 7. Kubernetes env (including envFrom Secrets) for the user manager and
 #    therefore the gateway. On tmpfs, never on the state volume, refreshed
@@ -98,7 +113,12 @@ rm -f /run/k8s-stdout && mkfifo -m 0600 /run/k8s-stdout
 #    untouched. Skip if the volume has not written it yet (a fresh volume,
 #    or a plain `docker run` outside the deployed pod).
 LOCAL_BIN_OPENCLAW=$HOME_DIR/.local/bin/openclaw
-if [ -f "$LOCAL_BIN_OPENCLAW" ] && ! mountpoint -q "$LOCAL_BIN_OPENCLAW" 2>/dev/null; then
+#    mount follows symlinks as root, so a planted ~/.local/bin/openclaw link
+#    (or parent link) would shadow an arbitrary container file: only mount over
+#    a regular file whose real path is itself.
+if [ -f "$LOCAL_BIN_OPENCLAW" ] && [ ! -L "$LOCAL_BIN_OPENCLAW" ] \
+   && [ "$(realpath "$LOCAL_BIN_OPENCLAW" 2>/dev/null)" = "$LOCAL_BIN_OPENCLAW" ] \
+   && ! mountpoint -q "$LOCAL_BIN_OPENCLAW" 2>/dev/null; then
   mount --bind /usr/local/libexec/openclaw-systemd/local-bin-openclaw-shadow "$LOCAL_BIN_OPENCLAW"
   log "shadowed $LOCAL_BIN_OPENCLAW for root"
 fi

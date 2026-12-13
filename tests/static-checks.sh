@@ -359,5 +359,30 @@ test "$rc" = 1
 rm -rf "$alt"
 rm -rf "$sb" "$pst"
 
+# Root writers on the PVC drop to uid/gid 1000 with no capabilities (kritika P0,
+# home-ops #2087). Every PVC path root touches goes through exactly these flags.
+F='--reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all'
+grep -qF "setpriv $F -- sh -c" /usr/local/bin/openclaw-probe-startup
+grep -qF 'mktemp "$d/.stall-marker.XXXXXX"' /usr/local/bin/openclaw-probe-startup
+grep -qF 'mv -T -f "$t" "$d/stall-marker"' /usr/local/bin/openclaw-probe-startup
+! grep -qF '> "$2.tmp"' /usr/local/bin/openclaw-probe-startup
+grep -qF "setpriv $F -- \"\$@\"" /usr/local/bin/openclaw-probe-live
+grep -qF "setpriv $F -- \"\$@\"" /usr/local/sbin/openclaw-systemd-entrypoint
+grep -qF "setpriv $F --" /usr/local/libexec/openclaw-systemd/bootstrap
+! grep -q 'install -d -o node' /usr/local/sbin/openclaw-systemd-entrypoint /usr/local/libexec/openclaw-systemd/bootstrap
+! grep -q 'chownSync(file' /usr/local/libexec/openclaw-systemd/prune-service-env.mjs
+grep -q 'as_node node .*prune-service-env.mjs' /usr/local/sbin/openclaw-systemd-entrypoint
+# The real util-linux setpriv accepts the flags (as uid 1000 it can only fail at
+# setgroups, not at flag parsing: that is the same failure the stub hides).
+out=$(setpriv $F -- id -u 2>&1 || true)
+case "$out" in *"unrecognized"*|*"invalid"*|*"unknown"*) echo "setpriv rejects the flags: $out"; exit 1 ;; esac
+# As root (the CI container's default user is not, so this is best effort): the
+# dropped process really runs as 1000 with empty capability sets.
+if [ "$(id -u)" = 0 ]; then
+  out=$(setpriv $F -- sh -c 'echo "$(id -u):$(id -g):$(id -G)"; grep -E "^Cap(Inh|Prm|Eff|Bnd):" /proc/self/status | tr -d "\n\t "')
+  echo "$out" | grep -qx '1000:1000:1000' || echo "$out" | head -1 | grep -qx '1000:1000:1000'
+  echo "$out" | grep -q 'CapInh:0000000000000000CapPrm:0000000000000000CapEff:0000000000000000CapBnd:0000000000000000'
+fi
+
 systemd --version | head -1
 echo "static checks passed"

@@ -14,7 +14,10 @@ export function prepareTempAncestors(home, uid = 1000) {
       try { fs.lstatSync(directory); throw new Error(`Refusing non-directory ${directory}`); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
       fs.mkdirSync(directory, { mode: 0o700 });
-      fs.chownSync(directory, uid, uid);
+      // fchown on an O_NOFOLLOW fd, not chown(path): the path may have been
+      // swapped for a symlink since mkdir, and root would chown the target.
+      const nf = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      try { fs.fchownSync(nf, uid, uid); } finally { fs.closeSync(nf); }
     }
     const before = fs.lstatSync(directory);
     if (!before.isDirectory() || ![0, uid].includes(before.uid)) {

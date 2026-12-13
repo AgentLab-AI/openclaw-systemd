@@ -31,6 +31,15 @@ gw() {
 # The state directory is an argument, not an environment variable, so nothing in
 # the pod's environment can point only the probe elsewhere; only tests pass one.
 state=${1:-/home/openclaw/.openclaw/state/openclaw-systemd}
+# This probe runs as ROOT and the state directory is on the PVC, owned and
+# writable by uid 1000, which can plant a symlink where a marker file is
+# expected. Root must never open those files: it would read (and, for
+# repair-blocked, echo into the probe output) whatever the link points at.
+# Content reads go through a process dropped to uid/gid 1000 with no
+# capabilities (writes use the same flags in openclaw-probe-startup).
+nread() {
+  timeout 2 setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- "$@" 2>/dev/null
+}
 g=$(gw is-failed)
 if [ "$g" = "failed" ]; then
   # Honor the block only for the image's current version, the same check
@@ -39,8 +48,9 @@ if [ "$g" = "failed" ]; then
   b=$state/repair-blocked
   if [ -f "$b" ]; then
     v=$(/usr/local/bin/node -p 'require("/app/package.json").version' 2>/dev/null)
-    if [ -n "$v" ] && [ "$(sed -n '1s/ .*//p' "$b")" = "$v" ]; then
-      echo "gateway held stopped by a failed repair: $(head -c 300 "$b")"; exit 0
+    bl=$(nread head -c 300 "$b")
+    if [ -n "$v" ] && [ "$(printf '%s\n' "$bl" | sed -n '1s/ .*//p')" = "$v" ]; then
+      echo "gateway held stopped by a failed repair: $bl"; exit 0
     fi
   fi
   # A stop request recorded for this very invocation (a marker left by an
@@ -53,7 +63,7 @@ if [ "$g" = "failed" ]; then
   # Only the ways a stopping process itself ends count: a non-zero exit, a
   # signal, a core dump, or a stop timeout. Anything else fails the probe.
   id=$(gw show -p InvocationID --value)
-  if [ -n "$id" ] && [ "$(head -n1 "$state/stop-requested" 2>/dev/null)" = "$id" ]; then
+  if [ -n "$id" ] && [ "$(nread head -n1 "$state/stop-requested")" = "$id" ]; then
     case "$(gw show -p Result --value)" in
       exit-code|signal|core-dump|timeout)
         echo "gateway stopped on request (exited failed)"; exit 0 ;;
