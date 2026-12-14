@@ -342,6 +342,25 @@ docker exec boot sh -ec '
 '
 docker exec boot openclaw-probe-live
 
+# The fd-warning recorder is on by default: the first start seeded the switch,
+# fd-trace-env wrote the runtime env file, and the gateway process (uid 1000
+# reads its own /proc entry) has --require <image preload> in NODE_OPTIONS.
+gateway_nodeopts() {
+  local pid
+  pid=$(as_node systemctl --user show -p MainPID --value openclaw-gateway.service)
+  test "$pid" -gt 0
+  as_node sh -c 'tr "\0" "\n" < /proc/$1/environ' _ "$pid" | grep '^NODE_OPTIONS=' || true
+}
+fd_pre=/usr/local/libexec/openclaw-systemd/fd-warning-trace.cjs
+
+echo "== the gateway environment carries the fd-warning recorder (on by default)"
+docker exec boot test -f /home/openclaw/.openclaw/debug/fd-warning-trace.on
+docker exec boot test -f "$fd_pre"
+logs=$(docker logs boot 2>&1)
+grep -q "fd-trace: recorder on (NODE_OPTIONS gets --require $fd_pre)" <<<"$logs"
+got=$(gateway_nodeopts); echo "gateway env: $got"
+test "$got" = "NODE_OPTIONS=--require $fd_pre"
+
 echo "== a fail-closed repair holds the gateway down but keeps the container live"
 # Doctor is simulated as failing through the user manager's environment (which
 # every unit it starts inherits), and a repair is forced. The gateway must
@@ -403,6 +422,15 @@ test "$(count_log 'repair: running doctor --fix (forced')" = 2
 wait_pending_cleared
 wait_marker_cleared
 docker exec boot openclaw-probe-live
+
+echo "== switch removed: the gateway restarts without the recorder, and it stays off"
+as_node rm -f /home/openclaw/.openclaw/debug/fd-warning-trace.on
+docker exec boot oc gateway stop --force
+docker exec boot oc gateway start
+wait_ready
+got=$(gateway_nodeopts); echo "gateway env: ${got:-<no NODE_OPTIONS>}"
+case "$got" in '' | NODE_OPTIONS=) ;; *) echo "recorder still in NODE_OPTIONS"; exit 1 ;; esac
+docker exec boot test ! -e /home/openclaw/.openclaw/debug/fd-warning-trace.on
 
 echo "== bind mount re-applies on a fresh /run after restart"
 check_root_openclaw_shadow

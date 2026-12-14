@@ -1,0 +1,48 @@
+#!/bin/sh
+# ExecStartPre (twice) from /etc/systemd/user/service.d/20-openclaw-gateway-fd-trace.conf
+# (applies to every user service). Usage: fd-trace-env [--clear] <unit> <envfile>
+# where <envfile> is %t/%n.nodeopts.env. Does nothing for any unit but the gateway.
+# --clear only removes <envfile>: systemd reads EnvironmentFile before every
+# command, so a previous start's file would otherwise mask the unit's real
+# NODE_OPTIONS in the generating run.
+#
+# The fd-warning recorder is ON when ~/.openclaw/debug/fd-warning-trace.on
+# exists. This script then writes $2 with NODE_OPTIONS = the NODE_OPTIONS this
+# start would otherwise get, plus `--require <image preload>`; the drop-in's
+# EnvironmentFile=-$2 overrides the unit's own (empty) Environment=NODE_OPTIONS=.
+# With the switch absent, $2 is removed and nothing changes.
+#
+# The first run seeds the switch (and a .seeded marker) so the recorder is on
+# by default; deleting the switch afterwards keeps it off. Runs as uid 1000
+# under the user manager. Never fails the start.
+PRELOAD=${FD_TRACE_PRELOAD:-/usr/local/libexec/openclaw-systemd/fd-warning-trace.cjs}
+clear=
+[ "${1:-}" = --clear ] && { clear=1; shift; }
+[ "${1:-}" = openclaw-gateway.service ] || exit 0
+out=${2:-}
+[ -n "$out" ] || exit 0
+if [ -n "$clear" ]; then rm -f "$out" 2>/dev/null; exit 0; fi
+dir=${HOME:-/home/openclaw}/.openclaw/debug
+on=$dir/fd-warning-trace.on
+seeded=$dir/.fd-warning-trace.seeded
+
+if [ ! -e "$on" ] && [ ! -e "$seeded" ] && [ ! -L "$on" ]; then
+  mkdir -p "$dir" 2>/dev/null && chmod 0700 "$dir" 2>/dev/null
+  ( set -C; : > "$seeded" && : > "$on" ) 2>/dev/null || true
+fi
+
+rm -f "$out" 2>/dev/null
+[ -f "$on" ] && [ ! -L "$on" ] || exit 0
+[ -r "$PRELOAD" ] || { echo "fd-trace: $PRELOAD missing; recorder not enabled"; exit 0; }
+
+# Idempotent even if --clear did not run: drop our own token before appending.
+cur=$(printf '%s' "${NODE_OPTIONS:-}" | sed -e "s# *--require[ =]$PRELOAD##g" -e 's/^ *//' -e 's/ *$//')
+new="${cur:+$cur }--require $PRELOAD"
+esc=$(printf '%s' "$new" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+tmp=$out.tmp.$$
+if printf 'NODE_OPTIONS="%s"\n' "$esc" > "$tmp" 2>/dev/null && mv -f "$tmp" "$out" 2>/dev/null; then
+  echo "fd-trace: recorder on (NODE_OPTIONS gets --require $PRELOAD); switch: $on"
+else
+  rm -f "$tmp" 2>/dev/null
+fi
+exit 0

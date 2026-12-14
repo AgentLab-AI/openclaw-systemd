@@ -93,6 +93,20 @@ What the Kubernetes startup probe sees: only the marker's modification time. It 
 
 A start that ended because a stop was requested (the kubelet killing the container on a failed startup probe, `openclaw gateway stop`, a node drain) is interrupted, not failed. `repair-if-needed` records each start's `InvocationID` in `state/start-invocation`; if the next start finds `start-pending` still set and `stop-requested` (see `mark-stop-requested`) names that same invocation, it clears `start-pending` and does not run the failed-start Doctor. A crash or hang has no `ExecStop` record, and a `stop-requested` left by an older start names a different invocation, so both still repair. A failure that was already counted (`start-pending` above 0) is not excused, and an upgrade or forced repair is never skipped.
 
+## fd-warning recorder
+
+Diagnostic for the Node warning `File descriptor N closed but not opened in unmanaged mode`. It is **on by default**. `fd-warning-trace.cjs` (in `/usr/local/libexec/openclaw-systemd/`) is loaded into the gateway and its child Node processes and workers through `NODE_OPTIONS=--require`. Per thread it records each distinct stack (with the JS caller) once, with counts, and stops after **24 hours or 50 unique stacks**, whichever comes first. It never throws, prints or exits; it adds nothing to the console.
+
+How it gets into the gateway: the generated gateway unit has an empty `Environment=NODE_OPTIONS=` and cannot be edited, and the entrypoint's `prune-service-env.mjs` deletes `NODE_OPTIONS` from `gateway.systemd.env` at boot. So `service.d/20-openclaw-gateway-fd-trace.conf` (a top-level drop-in, like the repair one, so OpenClaw does not seal its unit) runs `fd-trace-env` as an `ExecStartPre`. While `~/.openclaw/debug/fd-warning-trace.on` exists it writes `$XDG_RUNTIME_DIR/openclaw-gateway.service.nodeopts.env` (tmpfs) holding `NODE_OPTIONS=<what the unit would have> --require <preload>`, and the drop-in's later `EnvironmentFile=-` overrides the unit's `Environment=`. Without the switch no file exists and nothing changes. The only path ever passed to `--require` is the image's own, so node cannot fail to start on a missing file; `fd-trace-env` also checks it exists. The first start creates the switch (plus `.fd-warning-trace.seeded`, so a deleted switch stays deleted).
+
+- **Results:** `~/.openclaw/debug/fd-warning-trace.jsonl` (uid 1000, mode 0600, opened with `O_NOFOLLOW`). Rows: `{ts,pid,threadId,hash,count:1,stack}` for a first sighting and `{type:"counts",counts:{hash:delta}}` for repeats. Counts by stack, highest first:
+
+```sh
+jq -s '[.[]|if .type=="counts" then (.counts|to_entries[]|{hash:.key,n:.value}) elif .hash then {hash,n:.count,stack} else empty end] | group_by(.hash) | map({hash:.[0].hash, count:(map(.n)|add), stack:(map(.stack//empty)|.[0])}) | sort_by(-.count)' ~/.openclaw/debug/fd-warning-trace.jsonl
+```
+
+- **Turn it off:** `rm ~/.openclaw/debug/fd-warning-trace.on && openclaw gateway restart`. It stays off (the `.seeded` marker). To turn it back on, `touch` the file and restart.
+
 ## Tests
 
 CI builds the image, runs `tests/static-checks.sh` inside it, and boots it with systemd as PID 1 (`tests/boot-test.sh`): first-boot install, pinned heap, stop/start with the container staying up, and a clean halt. The static checks cover the repair decision table with Doctor simulated, and `tests/startup-probe.test.sh` covers the startup probe against stubbed `systemctl`, `journalctl` and `curl`, and `tests/maintenance.test.sh` covers the maintenance window and interrupted starts (marker create/remove, the progress deadline, hard cap and heartbeat, stale-owner cleanup, interrupted repairs not looping at every kill point from the guard write to the end of the handover, the marker lock, readiness-gated removal against a stubbed `/readyz`, `repair-retry`); run it locally with `sh tests/maintenance.test.sh`; the boot test runs Doctor for real on first boot and on a simulated failed start, checks that a plain restart skips it, and checks that a failing repair holds the gateway down with the container still live, then recovers through `repair-retry`.
