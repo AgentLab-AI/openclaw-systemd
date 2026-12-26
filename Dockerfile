@@ -1,4 +1,4 @@
-ARG OPENCLAW_VERSION=2026.12.8
+ARG OPENCLAW_VERSION=2026.12.21
 FROM ghcr.io/openclaw/openclaw:${OPENCLAW_VERSION}
 
 USER root
@@ -42,6 +42,7 @@ RUN chmod 0755 /usr/local/sbin/openclaw-systemd-entrypoint \
                /usr/local/bin/openclaw \
                /usr/local/bin/openclaw-probe-live \
                /usr/local/bin/openclaw-probe-ready \
+               /usr/local/bin/openclaw-probe-startup \
  && mkdir -p /etc/systemd/system/multi-user.target.wants \
  && ln -sf /etc/systemd/system/k8s-log.service \
            /etc/systemd/system/multi-user.target.wants/k8s-log.service \

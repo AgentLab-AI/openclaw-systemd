@@ -3,10 +3,17 @@
 // value (refreshed each boot) wins. Other keys are kept. The file is only
 // rewritten if every non-blank, non-comment line is a single-line KEY=value;
 // anything else (for example a quoted multi-line value) is left untouched.
-import { existsSync, readFileSync, writeFileSync, rmSync, chownSync, chmodSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, writeFileSync, rmSync, chmodSync } from "node:fs";
 
 const file = process.argv[2];
 if (!file || !existsSync(file)) process.exit(0);
+// The file is on the state volume, where uid 1000 can plant a symlink. The
+// entrypoint runs this as uid 1000 (so a link can only reach files that uid
+// already owns); refuse a link anyway, as a second layer.
+if (!lstatSync(file).isFile()) {
+  console.log(`openclaw-systemd: ${file} is not a regular file; left unchanged`);
+  process.exit(0);
+}
 
 const text = readFileSync(file, "utf8");
 const lines = text.split("\n");
@@ -49,7 +56,6 @@ if (kept.some((l) => assignment.test(l))) {
   writeFileSync(file, kept.join("\n"));
   // writeFileSync's mode only applies on create; enforce it on rewrite too.
   chmodSync(file, 0o600);
-  chownSync(file, 1000, 1000);
 } else {
   rmSync(file);
 }

@@ -19,8 +19,11 @@ run() {
 # OpenClaw builds the unit's PATH from the user bin dirs that exist at install
 # time. pnpm's are created later, by the gateway itself, and would otherwise
 # make `gateway status` report the service PATH as out of date.
-install -d -o node -g node /home/openclaw/.local /home/openclaw/.local/share \
-  /home/openclaw/.local/share/pnpm /home/openclaw/.local/share/pnpm/bin
+# This unit runs as root on the PVC, where uid 1000 can plant symlinks: create
+# the directories as uid 1000 with no capabilities (mkdir -p never chowns, and
+# uid 1000 cannot be tricked into touching anything it does not own).
+setpriv --reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all -- \
+  mkdir -p /home/openclaw/.local/share/pnpm/bin
 # An empty state volume has no config at all; give it the minimum a gateway
 # needs. An existing config is never rewritten here.
 if [ ! -f /home/openclaw/.openclaw/openclaw.json ]; then

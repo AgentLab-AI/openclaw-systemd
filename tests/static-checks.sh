@@ -72,6 +72,7 @@ r=/usr/local/libexec/openclaw-systemd/repair-if-needed
 d=/etc/systemd/user/service.d/10-openclaw-gateway-repair.conf
 test -x "$r"
 test -x /usr/local/libexec/openclaw-systemd/mark-healthy
+test -x /usr/local/bin/openclaw-probe-startup
 # Must live in the top-level service.d: OpenClaw seals its unit
 # (SERVICE_DEFINITION_SEALED [foreign-owner]) if a unit-specific drop-in is
 # owned by another account.
@@ -245,10 +246,18 @@ case "$*" in
   "--user is-failed openclaw-gateway.service") echo "$STUB_STATE"; [ "$STUB_STATE" = failed ] ;;
   "--user show -p InvocationID --value openclaw-gateway.service") echo "$STUB_INV" ;;
   "--user show -p Result --value openclaw-gateway.service") echo "${STUB_RESULT:-exit-code}" ;;
+  "--user show --timestamp=unix -p ActiveState -p ActiveEnterTimestamp -p InactiveExitTimestamp openclaw-gateway.service")
+    now=$(date +%s)
+    echo "ActiveState=$STUB_STATE"
+    echo "ActiveEnterTimestamp=@$((now - ${STUB_AGE:-0}))"
+    echo "InactiveExitTimestamp=@$((now - ${STUB_AGE:-0}))" ;;
   *) echo "unexpected systemctl $*" >&2; exit 2 ;;
 esac
 EOF
-chmod +x "$sb/setpriv" "$sb/systemctl"
+# For the start-progress check the probe hands to openclaw-probe-startup.
+printf '#!/bin/sh\nexit 22\n' > "$sb/curl"
+printf '#!/bin/sh\n[ "${STUB_LOG:-0}" = 1 ] && echo "gateway output"\nexit 0\n' > "$sb/journalctl"
+chmod +x "$sb/setpriv" "$sb/systemctl" "$sb/curl" "$sb/journalctl"
 rm -f "$pst/stop-requested" "$pst/repair-blocked"
 pl() { PATH=$sb:$PATH STUB_STATE=$1 STUB_INV=${2:-} STUB_RESULT=${3:-exit-code} sh "$probe" "$pst"; }
 want() { # want <exit> <state> [invocation] [Result]
@@ -293,6 +302,54 @@ want 0 failed "$inv1" timeout
 want 1 failed "$inv1" dependency
 want 1 failed "$inv1" resources
 want 1 failed "$inv1" protocol
+# A start that has not become healthy (start-pending) must keep progressing:
+# the startup probe passes a progressing start at once and then stops running.
+pp() { # pp <exit> <age> <logging 0|1> <state>
+  rc=0; out=$(PATH=$sb:$PATH STUB_STATE=${4:-activating} STUB_AGE=$2 STUB_LOG=$3 sh "$probe" "$pst") || rc=$?
+  test "$rc" = "$1" || { echo "probe(start-pending $2s log=$3 ${4:-activating}): exit $rc, want $1: $out"; exit 1; }
+}
+rm -f "$pst/stop-requested"
+pp 0 1000 0
+echo 0 > "$pst/start-pending"
+pp 0 1000 1
+pp 0 100 0
+pp 1 1000 0
+pp 1 4000 1
+pp 0 1000 1 active
+pp 1 1000 0 active
+# A deliberately stopped gateway is not a slow start, even with the marker.
+pp 0 4000 0 inactive
+# A settled gateway (start-pending cleared) is not checked for progress.
+rm -f "$pst/start-pending"
+pp 0 4000 0
+
+# End to end: a stalled start leaves a marker naming that start (read from
+# start-invocation) before openclaw-probe-live fails; a healthy-looking start
+# and an ordinary failure leave none.
+# probe-live derives the home as <state>/../.., so use the real layout here.
+plh=/tmp/pl-home; pls=$plh/state/openclaw-systemd
+rm -rf "$plh"; mkdir -p "$pls"
+pq() { # pq <exit> <age> <logging 0|1>
+  rc=0; out=$(PATH=$sb:$PATH STUB_STATE=activating STUB_AGE=$2 STUB_LOG=$3 sh "$probe" "$pls") || rc=$?
+  test "$rc" = "$1" || { echo "probe(stall $2s log=$3): exit $rc, want $1: $out"; exit 1; }
+}
+echo 0 > "$pls/start-pending"; echo "$inv2" > "$pls/start-invocation"
+pq 0 1000 1
+test ! -e "$pls/stall-marker"
+pq 1 1000 0
+test "$(cat "$pls/stall-marker")" = "$inv2"
+rm -f "$pls/stall-marker"
+pq 1 4000 1
+test "$(cat "$pls/stall-marker")" = "$inv2"
+rm -f "$pls/stall-marker" "$pls/start-pending" "$pls/start-invocation"
+echo "$inv1" > "$pst/stop-requested"
+want 1 failed "$inv1" dependency
+test ! -e "$pst/stall-marker" && test ! -e "$pls/stall-marker"
+rm -rf "$plh"
+# The marker and its consumers ship in the image, and clearing is wired.
+grep -q 'stall-marker' /usr/local/bin/openclaw-probe-startup
+grep -q 'stall-marker' /usr/local/libexec/openclaw-systemd/repair-if-needed
+grep -q 'stall-marker' /usr/local/libexec/openclaw-systemd/mark-healthy
 # The state directory comes from the argument only: a same-named environment
 # variable must not redirect the probe to a directory holding a marker.
 alt=/tmp/probe-alt; rm -rf "$alt"; mkdir -p "$alt"; echo "$inv1" > "$alt/stop-requested"
@@ -301,6 +358,62 @@ rc=0; OPENCLAW_SYSTEMD_STATE=$alt PATH=$sb:$PATH STUB_STATE=failed STUB_INV=$inv
 test "$rc" = 1
 rm -rf "$alt"
 rm -rf "$sb" "$pst"
+
+# Root writers on the PVC drop to uid/gid 1000 with no capabilities (kritika P0,
+# home-ops #2087). Every PVC path root touches goes through exactly these flags.
+F='--reuid=1000 --regid=1000 --clear-groups --inh-caps=-all --bounding-set=-all'
+grep -qF "setpriv $F -- sh -c" /usr/local/bin/openclaw-probe-startup
+grep -qF 'mktemp "$d/.stall-marker.XXXXXX"' /usr/local/bin/openclaw-probe-startup
+grep -qF 'mv -T -f "$t" "$d/stall-marker"' /usr/local/bin/openclaw-probe-startup
+! grep -qF '> "$2.tmp"' /usr/local/bin/openclaw-probe-startup
+grep -qF "setpriv $F -- \"\$@\"" /usr/local/bin/openclaw-probe-live
+grep -qF "setpriv $F -- \"\$@\"" /usr/local/sbin/openclaw-systemd-entrypoint
+grep -qF "setpriv $F --" /usr/local/libexec/openclaw-systemd/bootstrap
+! grep -q 'install -d -o node' /usr/local/sbin/openclaw-systemd-entrypoint /usr/local/libexec/openclaw-systemd/bootstrap
+! grep -q 'chownSync(file' /usr/local/libexec/openclaw-systemd/prune-service-env.mjs
+grep -q 'as_node node .*prune-service-env.mjs' /usr/local/sbin/openclaw-systemd-entrypoint
+# The real util-linux setpriv accepts the flags (as uid 1000 it can only fail at
+# setgroups, not at flag parsing: that is the same failure the stub hides).
+out=$(setpriv $F -- id -u 2>&1 || true)
+case "$out" in *"unrecognized"*|*"invalid"*|*"unknown"*) echo "setpriv rejects the flags: $out"; exit 1 ;; esac
+# As root (the CI container's default user is not, so this is best effort): the
+# dropped process really runs as 1000 with empty capability sets.
+if [ "$(id -u)" = 0 ]; then
+  out=$(setpriv $F -- sh -c 'echo "$(id -u):$(id -g):$(id -G)"; grep -E "^Cap(Inh|Prm|Eff|Bnd):" /proc/self/status | tr -d "\n\t "')
+  echo "$out" | grep -qx '1000:1000:1000' || echo "$out" | head -1 | grep -qx '1000:1000:1000'
+  echo "$out" | grep -q 'CapInh:0000000000000000CapPrm:0000000000000000CapEff:0000000000000000CapBnd:0000000000000000'
+fi
+
+# fd-warning recorder: the preload ships in the image, the drop-in is in the
+# top-level service.d, and fd-trace-env turns the switch file into NODE_OPTIONS.
+g=/usr/local/libexec/openclaw-systemd/fd-trace-env
+pre=/usr/local/libexec/openclaw-systemd/fd-warning-trace.cjs
+fd=/etc/systemd/user/service.d/20-openclaw-gateway-fd-trace.conf
+test -x "$g"; test -f "$pre"
+/usr/local/bin/node --check "$pre"
+grep -qx "ExecStartPre=-$g --clear %n %t/%n.nodeopts.env" "$fd"
+grep -qx "ExecStartPre=-$g %n %t/%n.nodeopts.env" "$fd"
+grep -qx 'EnvironmentFile=-%t/%n.nodeopts.env' "$fd"
+test ! -e /etc/systemd/user/openclaw-gateway.service.d
+fh=/tmp/fh; fo=/tmp/fh.env; fdbg=$fh/.openclaw/debug
+ft() { HOME=$fh NODE_OPTIONS="${1:-}" "$g" openclaw-gateway.service "$fo"; }
+rm -rf $fh $fo; mkdir -p $fdbg; touch $fdbg/.fd-warning-trace.seeded
+# Switch absent: no file, even if a stale one is there.
+echo stale > $fo; ft >/dev/null; test ! -e $fo
+# Switch present: existing value kept, preload appended, idempotent.
+touch $fdbg/fd-warning-trace.on
+ft >/dev/null; test "$(cat $fo)" = "NODE_OPTIONS=\"--require $pre\""
+ft "--max-old-space-size=8 --require $pre" >/dev/null
+test "$(cat $fo)" = "NODE_OPTIONS=\"--max-old-space-size=8 --require $pre\""
+# --clear removes it; other units are untouched.
+HOME=$fh "$g" --clear openclaw-gateway.service "$fo"; test ! -e $fo
+HOME=$fh "$g" dbus.service "$fo"; test ! -e $fo
+# Preload missing: nothing is written (node must never be pointed at it).
+FD_TRACE_PRELOAD=/nonexistent HOME=$fh "$g" openclaw-gateway.service "$fo" >/dev/null; test ! -e $fo
+# First start seeds the switch once; a deleted switch stays deleted.
+rm -rf $fh; ft >/dev/null; test -f $fdbg/fd-warning-trace.on; test -f $fo
+rm $fdbg/fd-warning-trace.on; ft >/dev/null; test ! -e $fdbg/fd-warning-trace.on; test ! -e $fo
+rm -rf $fh $fo
 
 systemd --version | head -1
 echo "static checks passed"
