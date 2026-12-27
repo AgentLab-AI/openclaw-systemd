@@ -58,3 +58,5 @@ STOPSIGNAL SIGRTMIN+3
 HEALTHCHECK NONE
 ENTRYPOINT ["/usr/local/sbin/openclaw-systemd-entrypoint"]
 CMD []
+
+# throwaway proof, never merge
