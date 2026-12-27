@@ -4,7 +4,7 @@
   "timezone": "America/New_York",
   "osvVulnerabilityAlerts": true,
   "gitAuthor": "Rob Landry <1853884+roblandry@users.noreply.github.com>",
-  "dependencyDashboard": true,
+  "dependencyDashboard": false,
   "customManagers": [
     {
       "customType": "regex",
